@@ -1,1 +1,19 @@
 @import "tailwindcss";
+
+@theme {
+  --color-ns-navy: #171A3A;
+  --color-ns-indigo: #5146E5;
+  --color-ns-aqua: #19B8D5;
+  --color-ns-bg: #F4F6FF;
+  --color-ns-mint: #A9F0E1;
+  --color-ns-amber: #FFB86B;
+}
+
+@layer base {
+  html,
+  body {
+    background-color: #F4F6FF;
+    color: #171A3A;
+    -webkit-tap-highlight-color: transparent;
+  }
+}

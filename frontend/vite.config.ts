@@ -11,11 +11,11 @@ export default defineConfig({
       registerType: "autoUpdate",
       includeAssets: ["pwa-192x192.png", "pwa-512x512.png"],
       manifest: {
-        name: "Income Certificate Application",
-        short_name: "Income Cert",
-        description: "Offline-first Income Certificate application form with reliable sync.",
-        theme_color: "#0f766e",
-        background_color: "#f8fafc",
+        name: "NirantarSeva — Services Without Interruption",
+        short_name: "NirantarSeva",
+        description: "Services Without Interruption. Public Services, Even Without Internet.",
+        theme_color: "#171A3A",
+        background_color: "#F4F6FF",
         display: "standalone",
         start_url: "/",
         icons: [
