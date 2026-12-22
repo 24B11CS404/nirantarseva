@@ -27,6 +27,7 @@ class Settings:
             "http://localhost:5173,http://127.0.0.1:5173,http://localhost:4173,http://127.0.0.1:4173",
         )
         self.cors_origins: list[str] = _parse_cors_origins(raw_origins)
+        self.token_ttl_hours: int = max(1, int(os.getenv("TOKEN_TTL_HOURS", "168")))
 
 
 @lru_cache

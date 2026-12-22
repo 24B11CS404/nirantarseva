@@ -7,9 +7,15 @@ class IncomeCertificateDB extends Dexie {
 
   constructor() {
     super("income-certificate-pwa");
+    // Preserve v1 schema verbatim so existing drafts and outbox records upgrade safely.
     this.version(1).stores({
       drafts: "id",
       outbox: "operation_id, status, createdAt",
+    });
+    // v2 adds optional ownerUserId index without removing or altering existing rows.
+    this.version(2).stores({
+      drafts: "id",
+      outbox: "operation_id, status, createdAt, ownerUserId",
     });
   }
 }

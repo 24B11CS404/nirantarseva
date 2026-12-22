@@ -4,16 +4,33 @@ from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 import secrets
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, HTTPException, status
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from app.auth import (
+    as_utc,
+    get_current_auth,
+    get_current_user,
+    hash_password,
+    issue_token,
+    verify_password,
+)
 from app.config import get_settings
-from app.db import Base, engine, get_db
-from app.models import IncomeCertificateApplication
-from app.schemas import SyncApplicationRequest, SyncApplicationResponse
+from app.db import ensure_schema, get_db
+from app.models import AuthToken, IncomeCertificateApplication, User
+from app.schemas import (
+    ApplicationItemResponse,
+    AuthResponse,
+    LoginRequest,
+    MeResponse,
+    RegisterRequest,
+    SyncApplicationRequest,
+    SyncApplicationResponse,
+    UserPublic,
+)
 
 
 def _generate_receipt_number() -> str:
@@ -24,15 +41,15 @@ def _generate_receipt_number() -> str:
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    Base.metadata.create_all(bind=engine)
+    ensure_schema()
     yield
 
 
 settings = get_settings()
 
 app = FastAPI(
-    title="Income Certificate Sync API",
-    version="1.0.0",
+    title="NirantarSeva Sync API",
+    version="2.0.0",
     lifespan=lifespan,
 )
 
@@ -42,7 +59,7 @@ app.add_middleware(
     allow_origins=["*"] if allow_all else settings.cors_origins,
     allow_credentials=False,
     allow_methods=["GET", "POST", "OPTIONS"],
-    allow_headers=["Content-Type"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 
@@ -51,9 +68,111 @@ def health() -> dict[str, str]:
     return {"status": "ok"}
 
 
+@app.post(
+    "/auth/register",
+    response_model=AuthResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+def register(
+    payload: RegisterRequest,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    existing = db.execute(
+        select(User).where(User.mobile_number == payload.mobile_number)
+    ).scalar_one_or_none()
+    if existing is not None:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this mobile number already exists. Please log in.",
+        )
+
+    user = User(
+        full_name=payload.full_name,
+        mobile_number=payload.mobile_number,
+        password_hash=hash_password(payload.password),
+        created_at=datetime.now(timezone.utc),
+    )
+    db.add(user)
+    try:
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="An account with this mobile number already exists. Please log in.",
+        )
+
+    db.refresh(user)
+    token, expires_at = issue_token(db, user)
+    return AuthResponse(
+        token=token,
+        expires_at=expires_at,
+        user=UserPublic.model_validate(user),
+    )
+
+
+@app.post("/auth/login", response_model=AuthResponse)
+def login(
+    payload: LoginRequest,
+    db: Session = Depends(get_db),
+) -> AuthResponse:
+    user = db.execute(
+        select(User).where(User.mobile_number == payload.mobile_number)
+    ).scalar_one_or_none()
+
+    if user is None or not verify_password(payload.password, user.password_hash):
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail="Incorrect mobile number or password.",
+        )
+
+    token, expires_at = issue_token(db, user)
+    return AuthResponse(
+        token=token,
+        expires_at=expires_at,
+        user=UserPublic.model_validate(user),
+    )
+
+
+@app.post("/auth/logout")
+def logout(
+    auth: tuple[AuthToken, User] = Depends(get_current_auth),
+    db: Session = Depends(get_db),
+) -> dict[str, str]:
+    token_row, _ = auth
+    token_row.revoked_at = datetime.now(timezone.utc)
+    db.commit()
+    return {"status": "ok"}
+
+
+@app.get("/auth/me", response_model=MeResponse)
+def me(
+    auth: tuple[AuthToken, User] = Depends(get_current_auth),
+) -> MeResponse:
+    token_row, user = auth
+    return MeResponse(
+        user=UserPublic.model_validate(user),
+        expires_at=as_utc(token_row.expires_at),
+    )
+
+
+@app.get("/applications", response_model=list[ApplicationItemResponse])
+def list_my_applications(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[ApplicationItemResponse]:
+    rows = db.execute(
+        select(IncomeCertificateApplication)
+        .where(IncomeCertificateApplication.user_id == current_user.id)
+        .order_by(IncomeCertificateApplication.received_at.desc())
+    ).scalars().all()
+    return [ApplicationItemResponse.model_validate(row) for row in rows]
+
+
 @app.post("/sync", response_model=SyncApplicationResponse)
 def sync_application(
     payload: SyncApplicationRequest,
+    current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> SyncApplicationResponse:
     existing = db.execute(
@@ -63,6 +182,11 @@ def sync_application(
     ).scalar_one_or_none()
 
     if existing is not None:
+        if existing.user_id != current_user.id:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="This operation ID belongs to a different account or legacy record.",
+            )
         return SyncApplicationResponse(
             operation_id=existing.operation_id,
             receipt_number=existing.receipt_number,
@@ -71,6 +195,7 @@ def sync_application(
         )
 
     record = IncomeCertificateApplication(
+        user_id=current_user.id,
         operation_id=payload.operation_id,
         receipt_number=_generate_receipt_number(),
         applicant_name=payload.applicant_name,
@@ -95,6 +220,11 @@ def sync_application(
             )
         ).scalar_one_or_none()
         if existing is not None:
+            if existing.user_id != current_user.id:
+                raise HTTPException(
+                    status_code=status.HTTP_403_FORBIDDEN,
+                    detail="This operation ID belongs to a different account or legacy record.",
+                )
             return SyncApplicationResponse(
                 operation_id=existing.operation_id,
                 receipt_number=existing.receipt_number,
