@@ -84,6 +84,113 @@ function getStatusMeta(item: OutboxRecord): StatusMeta {
   };
 }
 
+type CheckIssue = {
+  field: string;
+  reason: string;
+};
+
+type CompletenessResult = {
+  issues: CheckIssue[];
+  draftSavedOnDevice: boolean;
+  draftSavedAt: string | null;
+};
+
+function getCompletenessIssues(form: IncomeCertificateFormData): CheckIssue[] {
+  const issues: CheckIssue[] = [];
+
+  const fullName = form.applicant_name.trim();
+  if (!fullName) {
+    issues.push({ field: "Full Name", reason: "required" });
+  } else if (fullName.length < 2) {
+    issues.push({ field: "Full Name", reason: "must be at least 2 characters" });
+  } else if (fullName.length > 200) {
+    issues.push({ field: "Full Name", reason: "must be 200 characters or fewer" });
+  }
+
+  const parentName = form.parent_or_spouse_name.trim();
+  if (!parentName) {
+    issues.push({ field: "Parent / Spouse Name", reason: "required" });
+  } else if (parentName.length < 2) {
+    issues.push({
+      field: "Parent / Spouse Name",
+      reason: "must be at least 2 characters",
+    });
+  } else if (parentName.length > 200) {
+    issues.push({
+      field: "Parent / Spouse Name",
+      reason: "must be 200 characters or fewer",
+    });
+  }
+
+  if (!form.date_of_birth) {
+    issues.push({ field: "Date of Birth", reason: "required" });
+  } else {
+    const parsed = new Date(`${form.date_of_birth}T00:00:00`);
+    const today = new Date();
+    today.setHours(0, 0, 0, 0);
+    if (Number.isNaN(parsed.getTime())) {
+      issues.push({ field: "Date of Birth", reason: "enter a valid date" });
+    } else if (parsed > today) {
+      issues.push({
+        field: "Date of Birth",
+        reason: "cannot be in the future",
+      });
+    }
+  }
+
+  const district = form.district.trim();
+  if (!district) {
+    issues.push({ field: "District", reason: "required" });
+  } else if (district.length < 2) {
+    issues.push({ field: "District", reason: "must be at least 2 characters" });
+  } else if (district.length > 120) {
+    issues.push({ field: "District", reason: "must be 120 characters or fewer" });
+  }
+
+  const address = form.address.trim();
+  if (!address) {
+    issues.push({ field: "Residential Address", reason: "required" });
+  } else if (address.length < 5) {
+    issues.push({
+      field: "Residential Address",
+      reason: "must be at least 5 characters",
+    });
+  } else if (address.length > 1000) {
+    issues.push({
+      field: "Residential Address",
+      reason: "must be 1000 characters or fewer",
+    });
+  }
+
+  const rawIncome = form.annual_income.trim();
+  if (!rawIncome) {
+    issues.push({ field: "Annual Income (INR)", reason: "required" });
+  } else {
+    const income = Number(rawIncome);
+    if (!Number.isFinite(income) || income < 0) {
+      issues.push({
+        field: "Annual Income (INR)",
+        reason: "enter a valid number of 0 or more",
+      });
+    } else if (income > 999999999999.99) {
+      issues.push({
+        field: "Annual Income (INR)",
+        reason: "value is too large",
+      });
+    }
+  }
+
+  if (!form.income_source.trim()) {
+    issues.push({ field: "Income Source", reason: "required" });
+  }
+
+  if (!form.purpose.trim()) {
+    issues.push({ field: "Purpose", reason: "required" });
+  }
+
+  return issues;
+}
+
 export function App() {
   const [form, setForm] = useState<IncomeCertificateFormData>(EMPTY_FORM_DATA);
   const [draftLoaded, setDraftLoaded] = useState(false);
@@ -91,6 +198,7 @@ export function App() {
   const [isOnline, setIsOnline] = useState<boolean>(navigator.onLine);
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
+  const [checkResult, setCheckResult] = useState<CompletenessResult | null>(null);
 
   const outboxItems = useLiveQuery(
     () => db.outbox.orderBy("createdAt").reverse().toArray(),
@@ -151,6 +259,24 @@ export function App() {
       data: next,
       updatedAt,
     });
+
+    if (checkResult) {
+      setCheckResult({
+        issues: getCompletenessIssues(next),
+        draftSavedOnDevice: true,
+        draftSavedAt: updatedAt,
+      });
+    }
+  };
+
+  const handleCompletenessCheck = async () => {
+    const issues = getCompletenessIssues(form);
+    const savedDraft = await db.drafts.get("current").catch(() => undefined);
+    setCheckResult({
+      issues,
+      draftSavedOnDevice: Boolean(savedDraft),
+      draftSavedAt: savedDraft?.updatedAt ?? null,
+    });
   };
 
   const handleSubmit = async (event: FormEvent<HTMLFormElement>) => {
@@ -179,6 +305,7 @@ export function App() {
       await db.drafts.delete("current");
       setForm(EMPTY_FORM_DATA);
       setLastSavedAt(null);
+      setCheckResult(null);
 
       // Attempt sync right away; if offline, it remains pending in IndexedDB.
       void flushOutbox();
@@ -459,13 +586,93 @@ export function App() {
               </p>
             )}
 
-            <button
-              type="submit"
-              disabled={isSubmitting || !draftLoaded}
-              className="min-h-[48px] w-full rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:text-sm"
-            >
-              {isSubmitting ? "Saving..." : "Submit Application"}
-            </button>
+            <div className="flex flex-col gap-3 sm:flex-row">
+              <button
+                type="button"
+                onClick={() => void handleCompletenessCheck()}
+                disabled={!draftLoaded}
+                className="min-h-[48px] w-full rounded-xl border-2 border-[#19B8D5] bg-white px-5 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#19B8D5]/10 focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto sm:shrink-0 sm:text-sm"
+              >
+                Can I Go Home?
+              </button>
+
+              <button
+                type="submit"
+                disabled={isSubmitting || !draftLoaded}
+                className="min-h-[48px] w-full flex-1 rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:text-sm"
+              >
+                {isSubmitting ? "Saving..." : "Submit Application"}
+              </button>
+            </div>
+
+            {checkResult && (
+              <div
+                role="status"
+                aria-live="polite"
+                className={`rounded-xl border p-4 ${
+                  checkResult.issues.length > 0
+                    ? "border-[#FFB86B] bg-[#FFB86B]/20"
+                    : "border-[#19B8D5]/50 bg-[#A9F0E1]/30"
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-[#171A3A]">
+                    {checkResult.issues.length > 0
+                      ? "Missing Information"
+                      : "Ready for Submission"}
+                  </h3>
+                  <span
+                    className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                      checkResult.issues.length > 0
+                        ? "bg-[#FFB86B] text-[#171A3A]"
+                        : "bg-[#A9F0E1] text-[#171A3A] ring-1 ring-inset ring-[#171A3A]/10"
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        checkResult.issues.length > 0
+                          ? "bg-[#9A3412]"
+                          : "bg-[#0F766E]"
+                      }`}
+                    />
+                    {checkResult.draftSavedOnDevice
+                      ? "Draft saved on this device"
+                      : "Draft not saved yet"}
+                  </span>
+                </div>
+
+                <p className="mt-1.5 text-xs text-[#171A3A]/80">
+                  {checkResult.draftSavedOnDevice && checkResult.draftSavedAt
+                    ? `Last saved locally at ${new Date(
+                        checkResult.draftSavedAt
+                      ).toLocaleTimeString([], {
+                        hour: "2-digit",
+                        minute: "2-digit",
+                      })}.`
+                    : "No draft is stored in this device's local storage yet — edit any field to autosave."}
+                </p>
+
+                {checkResult.issues.length > 0 ? (
+                  <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-[#171A3A]">
+                    {checkResult.issues.map((issue) => (
+                      <li key={issue.field}>
+                        <strong>{issue.field}</strong> — {issue.reason}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="mt-2.5 text-xs font-medium text-[#171A3A]">
+                    All required fields look complete for this local check. Tap{" "}
+                    <strong>Submit Application</strong> when you are ready.
+                  </p>
+                )}
+
+                <p className="mt-3 border-t border-[#171A3A]/10 pt-2.5 text-[11px] text-[#171A3A]/75">
+                  Local check only. Receipt is confirmed only when an entry below
+                  shows <strong>Received by Office</strong> from the server.
+                </p>
+              </div>
+            )}
           </form>
         </section>
 
