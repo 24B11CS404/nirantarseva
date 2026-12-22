@@ -223,8 +223,15 @@ function getCompletenessIssues(form: IncomeCertificateFormData): CheckIssue[] {
   return issues;
 }
 
-type AppTab = "apply" | "dashboard";
+type AppView = "home" | "apply" | "applications" | "outbox";
+type FormStep = 1 | 2 | 3;
 type AuthMode = "login" | "register";
+
+const FORM_STEPS: { step: FormStep; label: string }[] = [
+  { step: 1, label: "Personal" },
+  { step: 2, label: "Income" },
+  { step: 3, label: "Review & Submit" },
+];
 
 export function App() {
   const [session, setSession] = useState<AuthSession | null>(() => {
@@ -234,7 +241,8 @@ export function App() {
     }
     return stored;
   });
-  const [activeTab, setActiveTab] = useState<AppTab>("apply");
+  const [activeView, setActiveView] = useState<AppView>("home");
+  const [formStep, setFormStep] = useState<FormStep>(1);
 
   // Auth form state
   const [authMode, setAuthMode] = useState<AuthMode>("login");
@@ -291,8 +299,22 @@ export function App() {
   );
 
   const totalPendingOnDevice = useMemo(
-    () => (allOutboxItems ?? []).filter((item) => item.status !== "confirmed").length,
+    () =>
+      (allOutboxItems ?? []).filter((item) => item.status !== "confirmed").length,
     [allOutboxItems]
+  );
+
+  const draftHasContent = useMemo(
+    () =>
+      Boolean(
+        form.applicant_name.trim() ||
+          form.parent_or_spouse_name.trim() ||
+          form.date_of_birth ||
+          form.district.trim() ||
+          form.address.trim() ||
+          form.annual_income.trim()
+      ),
+    [form]
   );
 
   const refreshServerApplications = useCallback(async () => {
@@ -394,10 +416,17 @@ export function App() {
               mobile_number: authMobile.trim(),
               password: authPassword,
             });
-      setSession(nextSession);
+      if (authMode === "register") {
+  await logoutUser(nextSession.token);
+  setAuthMode("login");
+  setAuthPassword("");
+  setAuthError("Account created. Please log in.");
+  return;
+}
+setSession(nextSession);
       setAuthPassword("");
       setHideUnclaimedPrompt(false);
-      setActiveTab("apply");
+      setActiveView("home");
     } catch (error) {
       setAuthError(
         error instanceof Error ? error.message : "Authentication failed."
@@ -415,6 +444,8 @@ export function App() {
     setAuthPassword("");
     setAuthError(null);
     setHideUnclaimedPrompt(false);
+    setActiveView("home");
+    setFormStep(1);
   };
 
   const handleClaimUnclaimed = async () => {
@@ -478,9 +509,15 @@ export function App() {
       return;
     }
 
-    const annualIncome = Number(form.annual_income);
-    if (!Number.isFinite(annualIncome) || annualIncome < 0) {
-      setFormError("Please enter a valid non-negative annual income.");
+    const issues = getCompletenessIssues(form);
+    if (issues.length > 0) {
+      const savedDraft = await db.drafts.get("current").catch(() => undefined);
+      setCheckResult({
+        issues,
+        draftSavedOnDevice: Boolean(savedDraft),
+        draftSavedAt: savedDraft?.updatedAt ?? null,
+      });
+      setFormError("Please fix the missing information listed below before continuing.");
       return;
     }
 
@@ -493,7 +530,7 @@ export function App() {
           date_of_birth: form.date_of_birth,
           address: form.address.trim(),
           district: form.district.trim(),
-          annual_income: annualIncome,
+          annual_income: Number(form.annual_income),
           income_source: form.income_source,
           purpose: form.purpose,
         },
@@ -504,6 +541,8 @@ export function App() {
       setForm(EMPTY_FORM_DATA);
       setLastSavedAt(null);
       setCheckResult(null);
+      setFormStep(1);
+      setActiveView("applications");
 
       // Attempt sync right away; if offline, it remains pending in IndexedDB.
       void flushOutbox().then(() => refreshServerApplications());
@@ -518,7 +557,7 @@ export function App() {
     }
   };
 
-  // Merge confirmed applications from server + local IndexedDB (deduped by operation_id).
+  // Merge confirmed applications from server + local IndexedDB (deduped internally by operation_id).
   const confirmedApplications = useMemo(() => {
     const byOpId = new Map<
       string,
@@ -584,6 +623,16 @@ export function App() {
     [userPendingItems, userAttentionCount]
   );
 
+  const totalApplicationsCount =
+    confirmedApplications.length + userPendingItems.length;
+
+  const formattedSavedTime = lastSavedAt
+    ? new Date(lastSavedAt).toLocaleTimeString([], {
+        hour: "2-digit",
+        minute: "2-digit",
+      })
+    : null;
+
   return (
     <div className="min-h-screen bg-[#F4F6FF] text-[#171A3A]">
       <header className="bg-[#171A3A] text-white shadow-md">
@@ -634,27 +683,32 @@ export function App() {
           </div>
 
           <div className="mt-6 border-t border-white/10 pt-5">
-            <h1 className="text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
-              Public Services,{" "}
-              <span className="text-[#19B8D5]">Even Without Internet.</span>
-            </h1>
-
-            {isAuthenticated && session && (
-              <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl bg-white/10 px-3.5 py-2.5 text-xs">
+            {isAuthenticated && session ? (
+              <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="min-w-0">
-                  <p className="truncate font-semibold text-white">
-                    {session.user.full_name}
+                  <h1 className="truncate text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
+                    Welcome,{" "}
+                    <span className="text-[#19B8D5]">
+                      {session.user.full_name}
+                    </span>
+                  </h1>
+                  <p className="mt-1 text-xs text-white/75 sm:text-sm">
+                    Public Services, Even Without Internet.
                   </p>
-                  <p className="text-white/70">{session.user.mobile_number}</p>
                 </div>
                 <button
                   type="button"
                   onClick={() => void handleLogout()}
-                  className="shrink-0 rounded-lg border border-white/25 px-3 py-1.5 font-semibold text-white transition hover:bg-white/15"
+                  className="shrink-0 rounded-xl border border-white/25 px-3.5 py-2 text-xs font-semibold text-white transition hover:bg-white/15"
                 >
                   Log Out
                 </button>
               </div>
+            ) : (
+              <h1 className="text-2xl font-bold leading-tight tracking-tight text-white sm:text-3xl">
+                Public Services,{" "}
+                <span className="text-[#19B8D5]">Even Without Internet.</span>
+              </h1>
             )}
           </div>
         </div>
@@ -680,7 +734,8 @@ export function App() {
             {!session?.expired && totalPendingOnDevice > 0 && (
               <div className="mb-5 rounded-xl border border-[#FFB86B] bg-[#FFB86B]/20 p-4 text-xs text-[#171A3A]">
                 <p className="font-bold">
-                  {totalPendingOnDevice} pending application(s) saved on this phone
+                  {totalPendingOnDevice} pending application(s) saved on this
+                  phone
                 </p>
                 <p className="mt-1">
                   Log in or register to review and sync them securely to your
@@ -821,49 +876,6 @@ export function App() {
           </section>
         ) : (
           <>
-            {/* Navigation Tabs */}
-            <nav
-              aria-label="Primary"
-              className="grid grid-cols-2 gap-1 rounded-2xl border border-[#171A3A]/10 bg-white p-1.5 shadow-sm"
-            >
-              <button
-                type="button"
-                onClick={() => setActiveTab("apply")}
-                className={`min-h-[44px] rounded-xl text-sm font-semibold transition ${
-                  activeTab === "apply"
-                    ? "bg-[#5146E5] text-white shadow-sm"
-                    : "text-[#171A3A]/75 hover:bg-[#F4F6FF]"
-                }`}
-              >
-                Apply
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setActiveTab("dashboard");
-                  void refreshServerApplications();
-                }}
-                className={`inline-flex min-h-[44px] items-center justify-center gap-2 rounded-xl text-sm font-semibold transition ${
-                  activeTab === "dashboard"
-                    ? "bg-[#5146E5] text-white shadow-sm"
-                    : "text-[#171A3A]/75 hover:bg-[#F4F6FF]"
-                }`}
-              >
-                Dashboard
-                {userPendingItems.length > 0 && (
-                  <span
-                    className={`rounded-full px-2 py-0.5 text-[11px] font-bold ${
-                      activeTab === "dashboard"
-                        ? "bg-[#FFB86B] text-[#171A3A]"
-                        : "bg-[#FFB86B] text-[#171A3A]"
-                    }`}
-                  >
-                    {userPendingItems.length}
-                  </span>
-                )}
-              </button>
-            </nav>
-
             {/* Unclaimed legacy pending applications prompt */}
             {unclaimedPendingItems.length > 0 && !hideUnclaimedPrompt && (
               <section
@@ -932,136 +944,362 @@ export function App() {
               </div>
             )}
 
-            {activeTab === "apply" ? (
-              <>
-                <section className="rounded-2xl border border-[#171A3A]/10 bg-white p-5 shadow-sm sm:p-6">
-                  <div className="mb-5 flex flex-wrap items-center justify-between gap-2 border-b border-[#171A3A]/10 pb-3.5">
-                    <div className="flex items-center gap-2">
-                      <span
-                        aria-hidden="true"
-                        className="h-2.5 w-2.5 rounded-full bg-[#19B8D5]"
-                      />
-                      <h2 className="text-base font-semibold text-[#171A3A]">
-                        Income Certificate Form
-                      </h2>
+            {/* HOME VIEW */}
+            {activeView === "home" && (
+              <section className="space-y-4">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setFormError(null);
+                    setActiveView("apply");
+                  }}
+                  className="group w-full rounded-2xl border border-[#171A3A]/10 bg-white p-5 text-left shadow-sm transition hover:border-[#5146E5]/50 hover:shadow-md focus:outline-none focus:ring-2 focus:ring-[#19B8D5] sm:p-6"
+                >
+                  <div className="flex items-center gap-4">
+                    <div
+                      aria-hidden="true"
+                      className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[#5146E5] text-white shadow-sm"
+                    >
+                      <svg
+                        className="h-7 w-7"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                        <path d="M14 2v6h6" />
+                        <path d="M12 18v-6" />
+                        <path d="M9 15h6" />
+                      </svg>
                     </div>
-                    <span className="rounded-full bg-[#F4F6FF] px-2.5 py-1 text-xs font-medium text-[#171A3A]/75">
-                      {lastSavedAt
-                        ? `Saved at ${new Date(lastSavedAt).toLocaleTimeString(
-                            [],
-                            {
-                              hour: "2-digit",
-                              minute: "2-digit",
-                            }
-                          )}`
-                        : "Autosave ready"}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-lg font-bold text-[#171A3A]">
+                          Apply for Income Certificate
+                        </h2>
+                        <span
+                          className={`rounded-full px-3 py-1 text-xs font-bold ${
+                            draftHasContent
+                              ? "bg-[#19B8D5]/20 text-[#171A3A]"
+                              : "bg-[#F4F6FF] text-[#171A3A]/75"
+                          }`}
+                        >
+                          {draftHasContent ? "1 draft saved" : "3-step form"}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm text-[#171A3A]/70">
+                        {draftHasContent
+                          ? formattedSavedTime
+                            ? `Continue your saved draft (last saved ${formattedSavedTime}).`
+                            : "Continue your saved draft on this phone."
+                          : "Start a new application. Autosaves on this phone."}
+                      </p>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="text-xl font-semibold text-[#5146E5] transition group-hover:translate-x-0.5"
+                    >
+                      →
                     </span>
                   </div>
+                </button>
 
-                  <form onSubmit={handleSubmit} className="space-y-4">
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div>
-                        <label
-                          htmlFor="applicant_name"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          Full Name
-                        </label>
-                        <input
-                          id="applicant_name"
-                          name="applicant_name"
-                          type="text"
-                          required
-                          minLength={2}
-                          value={form.applicant_name}
-                          onChange={updateField}
-                          placeholder="e.g. Asha Devi"
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="parent_or_spouse_name"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          Parent / Spouse Name
-                        </label>
-                        <input
-                          id="parent_or_spouse_name"
-                          name="parent_or_spouse_name"
-                          type="text"
-                          required
-                          minLength={2}
-                          value={form.parent_or_spouse_name}
-                          onChange={updateField}
-                          placeholder="e.g. Ramesh Kumar"
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-                      <div>
-                        <label
-                          htmlFor="date_of_birth"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          Date of Birth
-                        </label>
-                        <input
-                          id="date_of_birth"
-                          name="date_of_birth"
-                          type="date"
-                          required
-                          value={form.date_of_birth}
-                          onChange={updateField}
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="district"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          District
-                        </label>
-                        <input
-                          id="district"
-                          name="district"
-                          type="text"
-                          required
-                          minLength={2}
-                          value={form.district}
-                          onChange={updateField}
-                          placeholder="e.g. Pune"
-                          className={INPUT_CLASS}
-                        />
-                      </div>
-                    </div>
-
-                    <div>
-                      <label
-                        htmlFor="address"
-                        className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveView("applications");
+                    void refreshServerApplications();
+                  }}
+                  className="group w-full rounded-2xl border border-[#19B8D5]/40 bg-white p-5 text-left shadow-sm transition hover:border-[#19B8D5] hover:shadow-md focus:outline-none focus:ring-2 focus:ring-[#19B8D5] sm:p-6"
+                >
+                  <div className="flex items-center gap-4">
+                    <div
+                      aria-hidden="true"
+                      className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[#A9F0E1] text-[#171A3A]"
+                    >
+                      <svg
+                        className="h-7 w-7"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
                       >
-                        Residential Address
-                      </label>
-                      <textarea
-                        id="address"
-                        name="address"
-                        rows={3}
-                        required
-                        minLength={5}
-                        value={form.address}
-                        onChange={updateField}
-                        placeholder="House number, street, locality, PIN code"
-                        className={INPUT_CLASS}
-                      />
+                        <path d="M9 11l3 3L22 4" />
+                        <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11" />
+                      </svg>
                     </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-lg font-bold text-[#171A3A]">
+                          My Applications
+                        </h2>
+                        <span className="rounded-full bg-[#A9F0E1] px-3 py-1 text-sm font-bold text-[#171A3A] ring-1 ring-inset ring-[#171A3A]/10">
+                          {totalApplicationsCount}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm text-[#171A3A]/70">
+                        {confirmedApplications.length} Received by Office ·{" "}
+                        {userPendingItems.length} pending
+                      </p>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="text-xl font-semibold text-[#19B8D5] transition group-hover:translate-x-0.5"
+                    >
+                      →
+                    </span>
+                  </div>
+                </button>
 
-                    <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
+                <button
+                  type="button"
+                  onClick={() => setActiveView("outbox")}
+                  className="group w-full rounded-2xl border border-[#FFB86B]/80 bg-white p-5 text-left shadow-sm transition hover:border-[#FFB86B] hover:shadow-md focus:outline-none focus:ring-2 focus:ring-[#19B8D5] sm:p-6"
+                >
+                  <div className="flex items-center gap-4">
+                    <div
+                      aria-hidden="true"
+                      className="flex h-14 w-14 shrink-0 items-center justify-center rounded-2xl bg-[#FFB86B] text-[#171A3A]"
+                    >
+                      <svg
+                        className="h-7 w-7"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M22 12h-6l-2 3h-4l-2-3H2" />
+                        <path d="M5.45 5.11L2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+                      </svg>
+                    </div>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h2 className="text-lg font-bold text-[#171A3A]">
+                          Offline Outbox
+                        </h2>
+                        <span className="rounded-full bg-[#FFB86B] px-3 py-1 text-sm font-bold text-[#171A3A]">
+                          {userPendingItems.length}
+                        </span>
+                      </div>
+                      <p className="mt-1 text-sm text-[#171A3A]/70">
+                        {userPendingItems.length === 0
+                          ? "All caught up — nothing waiting on this phone."
+                          : userAttentionCount > 0
+                            ? `${userAttentionCount} Needs Attention · ${userOnlyOnPhoneCount} Only on this phone`
+                            : "Waiting on this phone to sync when online."}
+                      </p>
+                    </div>
+                    <span
+                      aria-hidden="true"
+                      className="text-xl font-semibold text-[#171A3A]/70 transition group-hover:translate-x-0.5"
+                    >
+                      →
+                    </span>
+                  </div>
+                </button>
+              </section>
+            )}
+
+            {/* APPLY VIEW (3-step form, NO application status list below) */}
+            {activeView === "apply" && (
+              <section className="rounded-2xl border border-[#171A3A]/10 bg-white p-5 shadow-sm sm:p-6">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFormError(null);
+                      setActiveView("home");
+                    }}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl bg-[#F4F6FF] px-3 py-2 text-xs font-semibold text-[#171A3A] transition hover:bg-[#19B8D5]/15"
+                  >
+                    ← Back
+                  </button>
+                  <span className="rounded-full bg-[#F4F6FF] px-2.5 py-1 text-xs font-medium text-[#171A3A]/75">
+                    {formattedSavedTime
+                      ? `Saved at ${formattedSavedTime}`
+                      : "Autosave ready"}
+                  </span>
+                </div>
+
+                <div className="mb-5 border-b border-[#171A3A]/10 pb-4">
+                  <h2 className="text-lg font-bold text-[#171A3A]">
+                    Income Certificate Form
+                  </h2>
+
+                  {/* 3-step stepper */}
+                  <ol
+                    aria-label="Form steps"
+                    className="mt-4 grid grid-cols-3 gap-2"
+                  >
+                    {FORM_STEPS.map(({ step, label }) => {
+                      const isCurrent = formStep === step;
+                      const isDone = formStep > step;
+                      return (
+                        <li key={step}>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setFormError(null);
+                              setFormStep(step);
+                            }}
+                            className={`flex w-full flex-col items-center gap-1.5 rounded-xl border px-2 py-2.5 text-center transition ${
+                              isCurrent
+                                ? "border-[#5146E5] bg-[#5146E5]/10 text-[#171A3A]"
+                                : isDone
+                                  ? "border-[#19B8D5]/50 bg-[#A9F0E1]/25 text-[#171A3A]"
+                                  : "border-[#171A3A]/10 bg-[#F4F6FF]/60 text-[#171A3A]/65 hover:border-[#19B8D5]/50"
+                            }`}
+                          >
+                            <span
+                              className={`flex h-6 w-6 items-center justify-center rounded-full text-xs font-bold ${
+                                isCurrent
+                                  ? "bg-[#5146E5] text-white"
+                                  : isDone
+                                    ? "bg-[#19B8D5] text-[#171A3A]"
+                                    : "bg-white text-[#171A3A]/70 ring-1 ring-[#171A3A]/15"
+                              }`}
+                            >
+                              {isDone ? "✓" : step}
+                            </span>
+                            <span className="text-[11px] font-semibold leading-tight sm:text-xs">
+                              {label}
+                            </span>
+                          </button>
+                        </li>
+                      );
+                    })}
+                  </ol>
+                </div>
+
+                <form onSubmit={handleSubmit} className="space-y-4">
+                  {/* Step 1: Personal */}
+                  {formStep === 1 && (
+                    <div className="space-y-4">
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="applicant_name"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                          >
+                            Full Name
+                          </label>
+                          <input
+                            id="applicant_name"
+                            name="applicant_name"
+                            type="text"
+                            value={form.applicant_name}
+                            onChange={updateField}
+                            placeholder="e.g. Asha Devi"
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="parent_or_spouse_name"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                          >
+                            Parent / Spouse Name
+                          </label>
+                          <input
+                            id="parent_or_spouse_name"
+                            name="parent_or_spouse_name"
+                            type="text"
+                            value={form.parent_or_spouse_name}
+                            onChange={updateField}
+                            placeholder="e.g. Ramesh Kumar"
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="date_of_birth"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                          >
+                            Date of Birth
+                          </label>
+                          <input
+                            id="date_of_birth"
+                            name="date_of_birth"
+                            type="date"
+                            value={form.date_of_birth}
+                            onChange={updateField}
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="district"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                          >
+                            District
+                          </label>
+                          <input
+                            id="district"
+                            name="district"
+                            type="text"
+                            value={form.district}
+                            onChange={updateField}
+                            placeholder="e.g. Pune"
+                            className={INPUT_CLASS}
+                          />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="address"
+                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
+                        >
+                          Residential Address
+                        </label>
+                        <textarea
+                          id="address"
+                          name="address"
+                          rows={3}
+                          value={form.address}
+                          onChange={updateField}
+                          placeholder="House number, street, locality, PIN code"
+                          className={INPUT_CLASS}
+                        />
+                      </div>
+
+                      <div className="flex flex-col gap-3 pt-2 sm:flex-row">
+                        <button
+                          type="button"
+                          onClick={() => setActiveView("home")}
+                          className="min-h-[48px] w-full rounded-xl border border-[#171A3A]/20 bg-white px-5 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#F4F6FF] sm:w-auto sm:text-sm"
+                        >
+                          ← Back
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError(null);
+                            setFormStep(2);
+                          }}
+                          className="min-h-[48px] w-full flex-1 rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 sm:text-sm"
+                        >
+                          Next: Income →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 2: Income */}
+                  {formStep === 2 && (
+                    <div className="space-y-4">
                       <div>
                         <label
                           htmlFor="annual_income"
@@ -1076,7 +1314,6 @@ export function App() {
                           inputMode="decimal"
                           min={0}
                           step="0.01"
-                          required
                           value={form.annual_income}
                           onChange={updateField}
                           placeholder="180000"
@@ -1084,234 +1321,311 @@ export function App() {
                         />
                       </div>
 
-                      <div>
-                        <label
-                          htmlFor="income_source"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          Income Source
-                        </label>
-                        <select
-                          id="income_source"
-                          name="income_source"
-                          required
-                          value={form.income_source}
-                          onChange={updateField}
-                          className={INPUT_CLASS}
-                        >
-                          {INCOME_SOURCES.map((source) => (
-                            <option key={source} value={source}>
-                              {source}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-
-                      <div>
-                        <label
-                          htmlFor="purpose"
-                          className="mb-1.5 block text-sm font-medium text-[#171A3A]"
-                        >
-                          Purpose
-                        </label>
-                        <select
-                          id="purpose"
-                          name="purpose"
-                          required
-                          value={form.purpose}
-                          onChange={updateField}
-                          className={INPUT_CLASS}
-                        >
-                          {PURPOSES.map((item) => (
-                            <option key={item} value={item}>
-                              {item}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
-                    </div>
-
-                    {formError && (
-                      <p
-                        role="alert"
-                        className="rounded-xl border border-[#FFB86B] bg-[#FFB86B]/25 px-3.5 py-2.5 text-sm font-medium text-[#171A3A]"
-                      >
-                        {formError}
-                      </p>
-                    )}
-
-                    <div className="flex flex-col gap-3 sm:flex-row">
-                      <button
-                        type="button"
-                        onClick={() => void handleCompletenessCheck()}
-                        disabled={!draftLoaded}
-                        className="min-h-[48px] w-full rounded-xl border-2 border-[#19B8D5] bg-white px-5 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#19B8D5]/10 focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:w-auto sm:shrink-0 sm:text-sm"
-                      >
-                        Can I Go Home?
-                      </button>
-
-                      <button
-                        type="submit"
-                        disabled={isSubmitting || !draftLoaded}
-                        className="min-h-[48px] w-full flex-1 rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-60 sm:text-sm"
-                      >
-                        {isSubmitting ? "Saving..." : "Submit Application"}
-                      </button>
-                    </div>
-
-                    {checkResult && (
-                      <div
-                        role="status"
-                        aria-live="polite"
-                        className={`rounded-xl border p-4 ${
-                          checkResult.issues.length > 0
-                            ? "border-[#FFB86B] bg-[#FFB86B]/20"
-                            : "border-[#19B8D5]/50 bg-[#A9F0E1]/30"
-                        }`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <h3 className="text-sm font-bold text-[#171A3A]">
-                            {checkResult.issues.length > 0
-                              ? "Missing Information"
-                              : "Ready for Submission"}
-                          </h3>
-                          <span
-                            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
-                              checkResult.issues.length > 0
-                                ? "bg-[#FFB86B] text-[#171A3A]"
-                                : "bg-[#A9F0E1] text-[#171A3A] ring-1 ring-inset ring-[#171A3A]/10"
-                            }`}
+                      <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                        <div>
+                          <label
+                            htmlFor="income_source"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
                           >
-                            <span
-                              className={`h-1.5 w-1.5 rounded-full ${
-                                checkResult.issues.length > 0
-                                  ? "bg-[#9A3412]"
-                                  : "bg-[#0F766E]"
-                              }`}
-                            />
-                            {checkResult.draftSavedOnDevice
-                              ? "Draft saved on this device"
-                              : "Draft not saved yet"}
-                          </span>
+                            Income Source
+                          </label>
+                          <select
+                            id="income_source"
+                            name="income_source"
+                            value={form.income_source}
+                            onChange={updateField}
+                            className={INPUT_CLASS}
+                          >
+                            {INCOME_SOURCES.map((source) => (
+                              <option key={source} value={source}>
+                                {source}
+                              </option>
+                            ))}
+                          </select>
                         </div>
 
-                        <p className="mt-1.5 text-xs text-[#171A3A]/80">
-                          {checkResult.draftSavedOnDevice &&
-                          checkResult.draftSavedAt
-                            ? `Last saved locally at ${new Date(
-                                checkResult.draftSavedAt
-                              ).toLocaleTimeString([], {
-                                hour: "2-digit",
-                                minute: "2-digit",
-                              })}.`
-                            : "No draft is stored in this device's local storage yet — edit any field to autosave."}
-                        </p>
-
-                        {checkResult.issues.length > 0 ? (
-                          <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-[#171A3A]">
-                            {checkResult.issues.map((issue) => (
-                              <li key={issue.field}>
-                                <strong>{issue.field}</strong> — {issue.reason}
-                              </li>
-                            ))}
-                          </ul>
-                        ) : (
-                          <p className="mt-2.5 text-xs font-medium text-[#171A3A]">
-                            All required fields look complete for this local
-                            check. Tap <strong>Submit Application</strong> when
-                            you are ready.
-                          </p>
-                        )}
-
-                        <p className="mt-3 border-t border-[#171A3A]/10 pt-2.5 text-[11px] text-[#171A3A]/75">
-                          Local check only. Receipt is confirmed only when an
-                          entry shows <strong>Received by Office</strong> from
-                          the server.
-                        </p>
-                      </div>
-                    )}
-                  </form>
-                </section>
-
-                {userOutboxItems.length > 0 && (
-                  <section className="rounded-2xl border border-[#171A3A]/10 bg-white p-5 shadow-sm sm:p-6">
-                    <div className="mb-4 flex items-center justify-between gap-2">
-                      <h2 className="text-base font-semibold text-[#171A3A]">
-                        Submission Status
-                      </h2>
-                      <span className="rounded-full bg-[#F4F6FF] px-2.5 py-0.5 text-xs font-semibold text-[#171A3A]/75">
-                        {userOutboxItems.length}
-                      </span>
-                    </div>
-
-                    <ul className="space-y-3">
-                      {userOutboxItems.map((item) => {
-                        const meta = getStatusMeta(item);
-                        const isConfirmed = meta.label === "Received by Office";
-
-                        return (
-                          <li
-                            key={item.operation_id}
-                            className={`rounded-xl border p-4 ${meta.cardClass}`}
+                        <div>
+                          <label
+                            htmlFor="purpose"
+                            className="mb-1.5 block text-sm font-medium text-[#171A3A]"
                           >
-                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
-                              <p className="text-sm font-semibold text-[#171A3A]">
-                                {item.payload.applicant_name} — ₹
-                                {item.payload.annual_income.toLocaleString(
-                                  "en-IN"
-                                )}
-                              </p>
-                              <span
-                                className={`inline-flex w-fit items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${meta.badgeClass}`}
-                              >
-                                <span
-                                  className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`}
-                                />
-                                {meta.label}
-                              </span>
-                            </div>
+                            Purpose
+                          </label>
+                          <select
+                            id="purpose"
+                            name="purpose"
+                            value={form.purpose}
+                            onChange={updateField}
+                            className={INPUT_CLASS}
+                          >
+                            {PURPOSES.map((item) => (
+                              <option key={item} value={item}>
+                                {item}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      </div>
 
-                            <div className="mt-2.5 space-y-1 text-xs text-[#171A3A]/80">
-                              <p className="break-all">
-                                Operation ID:{" "}
-                                <code className="rounded bg-white/70 px-1.5 py-0.5 font-mono text-[11px] text-[#171A3A]">
-                                  {item.operation_id}
-                                </code>
-                              </p>
-                              {isConfirmed ? (
-                                <>
-                                  <p>
-                                    Receipt No:{" "}
-                                    <strong className="text-[#171A3A]">
-                                      {item.receiptNumber}
-                                    </strong>
-                                  </p>
-                                  {item.receivedAt && (
-                                    <p>
-                                      Confirmed at: {formatTime(item.receivedAt)}
-                                    </p>
-                                  )}
-                                </>
-                              ) : (
-                                <>
-                                  <p>{meta.helper}</p>
-                                  {item.lastError && (
-                                    <p className="break-words font-medium text-[#7C2D12]">
-                                      Last attempt: {item.lastError}
-                                    </p>
-                                  )}
-                                </>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ul>
-                  </section>
-                )}
-              </>
-            ) : (
+                      <div className="flex flex-col gap-3 pt-2 sm:flex-row">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError(null);
+                            setFormStep(1);
+                          }}
+                          className="min-h-[48px] w-full rounded-xl border border-[#171A3A]/20 bg-white px-5 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#F4F6FF] sm:w-auto sm:text-sm"
+                        >
+                          ← Back
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError(null);
+                            setFormStep(3);
+                          }}
+                          className="min-h-[48px] w-full flex-1 rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 sm:text-sm"
+                        >
+                          Next: Review &amp; Submit →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Step 3: Review & Submit */}
+                  {formStep === 3 && (
+                    <div className="space-y-4">
+                      <div className="rounded-xl border border-[#171A3A]/10 bg-[#F4F6FF]/70 p-4">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-[#171A3A]">
+                            Personal Details
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setFormStep(1)}
+                            className="text-xs font-semibold text-[#5146E5] underline"
+                          >
+                            Edit
+                          </button>
+                        </div>
+                        <dl className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-2">
+                          <div>
+                            <dt className="text-[#171A3A]/60">Full Name</dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.applicant_name.trim() || "Not provided"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[#171A3A]/60">
+                              Parent / Spouse Name
+                            </dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.parent_or_spouse_name.trim() ||
+                                "Not provided"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[#171A3A]/60">Date of Birth</dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.date_of_birth || "Not provided"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[#171A3A]/60">District</dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.district.trim() || "Not provided"}
+                            </dd>
+                          </div>
+                          <div className="sm:col-span-2">
+                            <dt className="text-[#171A3A]/60">
+                              Residential Address
+                            </dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.address.trim() || "Not provided"}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      <div className="rounded-xl border border-[#171A3A]/10 bg-[#F4F6FF]/70 p-4">
+                        <div className="mb-2 flex items-center justify-between gap-2">
+                          <h3 className="text-sm font-bold text-[#171A3A]">
+                            Income Details
+                          </h3>
+                          <button
+                            type="button"
+                            onClick={() => setFormStep(2)}
+                            className="text-xs font-semibold text-[#5146E5] underline"
+                          >
+                            Edit
+                          </button>
+                        </div>
+                        <dl className="grid grid-cols-1 gap-2 text-xs sm:grid-cols-3">
+                          <div>
+                            <dt className="text-[#171A3A]/60">
+                              Annual Income (INR)
+                            </dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.annual_income.trim()
+                                ? `₹${Number(form.annual_income).toLocaleString(
+                                    "en-IN"
+                                  )}`
+                                : "Not provided"}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[#171A3A]/60">Income Source</dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.income_source}
+                            </dd>
+                          </div>
+                          <div>
+                            <dt className="text-[#171A3A]/60">Purpose</dt>
+                            <dd className="font-semibold text-[#171A3A]">
+                              {form.purpose}
+                            </dd>
+                          </div>
+                        </dl>
+                      </div>
+
+                      {formError && (
+                        <p
+                          role="alert"
+                          className="rounded-xl border border-[#FFB86B] bg-[#FFB86B]/25 px-3.5 py-2.5 text-sm font-medium text-[#171A3A]"
+                        >
+                          {formError}
+                        </p>
+                      )}
+
+                      <div className="flex flex-col gap-3 pt-1 sm:flex-row">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setFormError(null);
+                            setFormStep(2);
+                          }}
+                          className="min-h-[48px] w-full rounded-xl border border-[#171A3A]/20 bg-white px-4 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#F4F6FF] sm:w-auto sm:text-sm"
+                        >
+                          ← Back
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void handleCompletenessCheck()}
+                          disabled={!draftLoaded}
+                          className="min-h-[48px] w-full rounded-xl border-2 border-[#19B8D5] bg-white px-4 py-3 text-base font-semibold text-[#171A3A] transition hover:bg-[#19B8D5]/10 focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 disabled:opacity-60 sm:w-auto sm:shrink-0 sm:text-sm"
+                        >
+                          Can I Go Home?
+                        </button>
+                        <button
+                          type="submit"
+                          disabled={isSubmitting || !draftLoaded}
+                          className="min-h-[48px] w-full flex-1 rounded-xl bg-[#5146E5] px-5 py-3 text-base font-semibold text-white shadow-sm transition hover:bg-[#4338CA] focus:outline-none focus:ring-2 focus:ring-[#19B8D5] focus:ring-offset-2 disabled:opacity-60 sm:text-sm"
+                        >
+                          {isSubmitting ? "Saving..." : "Submit Application"}
+                        </button>
+                      </div>
+
+                      {checkResult && (
+                        <div
+                          role="status"
+                          aria-live="polite"
+                          className={`rounded-xl border p-4 ${
+                            checkResult.issues.length > 0
+                              ? "border-[#FFB86B] bg-[#FFB86B]/20"
+                              : "border-[#19B8D5]/50 bg-[#A9F0E1]/30"
+                          }`}
+                        >
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <h3 className="text-sm font-bold text-[#171A3A]">
+                              {checkResult.issues.length > 0
+                                ? "Missing Information"
+                                : "Ready for Submission"}
+                            </h3>
+                            <span
+                              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-semibold ${
+                                checkResult.issues.length > 0
+                                  ? "bg-[#FFB86B] text-[#171A3A]"
+                                  : "bg-[#A9F0E1] text-[#171A3A] ring-1 ring-inset ring-[#171A3A]/10"
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  checkResult.issues.length > 0
+                                    ? "bg-[#9A3412]"
+                                    : "bg-[#0F766E]"
+                                }`}
+                              />
+                              {checkResult.draftSavedOnDevice
+                                ? "Draft saved on this device"
+                                : "Draft not saved yet"}
+                            </span>
+                          </div>
+
+                          <p className="mt-1.5 text-xs text-[#171A3A]/80">
+                            {checkResult.draftSavedOnDevice &&
+                            checkResult.draftSavedAt
+                              ? `Last saved locally at ${new Date(
+                                  checkResult.draftSavedAt
+                                ).toLocaleTimeString([], {
+                                  hour: "2-digit",
+                                  minute: "2-digit",
+                                })}.`
+                              : "No draft is stored in this device's local storage yet — edit any field to autosave."}
+                          </p>
+
+                          {checkResult.issues.length > 0 ? (
+                            <ul className="mt-3 list-disc space-y-1 pl-5 text-xs text-[#171A3A]">
+                              {checkResult.issues.map((issue) => (
+                                <li key={issue.field}>
+                                  <strong>{issue.field}</strong> —{" "}
+                                  {issue.reason}
+                                </li>
+                              ))}
+                            </ul>
+                          ) : (
+                            <p className="mt-2.5 text-xs font-medium text-[#171A3A]">
+                              All required fields look complete for this local
+                              check. Tap <strong>Submit Application</strong>{" "}
+                              when you are ready.
+                            </p>
+                          )}
+
+                          <p className="mt-3 border-t border-[#171A3A]/10 pt-2.5 text-[11px] text-[#171A3A]/75">
+                            Local check only. Receipt is confirmed only when an
+                            entry in <strong>My Applications</strong> shows{" "}
+                            <strong>Received by Office</strong> from the server.
+                          </p>
+                        </div>
+                      )}
+                    </div>
+                  )}
+                </form>
+              </section>
+            )}
+
+            {/* MY APPLICATIONS VIEW (status lives here, NO Operation ID shown) */}
+            {activeView === "applications" && (
               <section className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView("home")}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#171A3A]/10 bg-white px-3.5 py-2 text-xs font-semibold text-[#171A3A] shadow-sm transition hover:bg-[#19B8D5]/10"
+                  >
+                    ← Back to Home
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isOnline || dashboardLoading}
+                    onClick={() =>
+                      void flushOutbox().then(() => refreshServerApplications())
+                    }
+                    className="min-h-[40px] rounded-xl border border-[#19B8D5] bg-white px-3.5 py-2 text-xs font-semibold text-[#171A3A] shadow-sm transition hover:bg-[#19B8D5]/10 disabled:opacity-50"
+                  >
+                    {dashboardLoading ? "Refreshing..." : "Sync & Refresh"}
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-3 gap-2.5 sm:gap-3">
                   <div className="rounded-2xl border border-[#19B8D5]/40 bg-[#A9F0E1]/40 p-3.5 text-center sm:p-4">
                     <p className="text-2xl font-bold text-[#171A3A]">
@@ -1340,29 +1654,15 @@ export function App() {
                 </div>
 
                 <div className="rounded-2xl border border-[#171A3A]/10 bg-white p-5 shadow-sm sm:p-6">
-                  <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-base font-semibold text-[#171A3A]">
-                        My Applications
-                      </h2>
-                      <p className="text-xs text-[#171A3A]/60">
-                        {isOnline
-                          ? "Synced with your NirantarSeva account."
-                          : "Offline view — showing saved records on this phone."}
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      disabled={!isOnline || dashboardLoading}
-                      onClick={() =>
-                        void flushOutbox().then(() =>
-                          refreshServerApplications()
-                        )
-                      }
-                      className="rounded-xl border border-[#19B8D5] px-3.5 py-2 text-xs font-semibold text-[#171A3A] transition hover:bg-[#19B8D5]/10 disabled:opacity-50"
-                    >
-                      {dashboardLoading ? "Refreshing..." : "Sync & Refresh"}
-                    </button>
+                  <div className="mb-4">
+                    <h2 className="text-base font-bold text-[#171A3A]">
+                      My Applications
+                    </h2>
+                    <p className="text-xs text-[#171A3A]/60">
+                      {isOnline
+                        ? "Synced with your NirantarSeva account."
+                        : "Offline view — showing saved records on this phone."}
+                    </p>
                   </div>
 
                   {dashboardError && (
@@ -1378,8 +1678,8 @@ export function App() {
                         No applications yet
                       </p>
                       <p className="mt-1 text-xs text-[#171A3A]/65">
-                        Use the Apply tab to create your first Income
-                        Certificate application.
+                        Go back to Home and tap Apply for Income Certificate to
+                        start.
                       </p>
                     </div>
                   ) : (
@@ -1451,6 +1751,101 @@ export function App() {
                           </div>
                         </li>
                       ))}
+                    </ul>
+                  )}
+                </div>
+              </section>
+            )}
+
+            {/* OFFLINE OUTBOX VIEW (NO Operation ID shown) */}
+            {activeView === "outbox" && (
+              <section className="space-y-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setActiveView("home")}
+                    className="inline-flex min-h-[40px] items-center gap-1.5 rounded-xl border border-[#171A3A]/10 bg-white px-3.5 py-2 text-xs font-semibold text-[#171A3A] shadow-sm transition hover:bg-[#19B8D5]/10"
+                  >
+                    ← Back to Home
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!isOnline || userPendingItems.length === 0}
+                    onClick={() =>
+                      void flushOutbox().then(() => refreshServerApplications())
+                    }
+                    className="min-h-[40px] rounded-xl bg-[#5146E5] px-4 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-[#4338CA] disabled:opacity-50"
+                  >
+                    Sync Now
+                  </button>
+                </div>
+
+                <div className="rounded-2xl border border-[#171A3A]/10 bg-white p-5 shadow-sm sm:p-6">
+                  <div className="mb-4 flex items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-base font-bold text-[#171A3A]">
+                        Offline Outbox
+                      </h2>
+                      <p className="text-xs text-[#171A3A]/60">
+                        Applications saved on this phone waiting to sync with
+                        the office.
+                      </p>
+                    </div>
+                    <span className="rounded-full bg-[#FFB86B] px-3 py-1 text-xs font-bold text-[#171A3A]">
+                      {userPendingItems.length}
+                    </span>
+                  </div>
+
+                  {userPendingItems.length === 0 ? (
+                    <div className="rounded-xl border border-[#19B8D5]/30 bg-[#A9F0E1]/25 p-6 text-center">
+                      <p className="text-sm font-semibold text-[#171A3A]">
+                        All caught up
+                      </p>
+                      <p className="mt-1 text-xs text-[#171A3A]/75">
+                        No pending applications are waiting on this phone right
+                        now.
+                      </p>
+                    </div>
+                  ) : (
+                    <ul className="space-y-3">
+                      {userPendingItems.map((item) => {
+                        const meta = getStatusMeta(item);
+                        return (
+                          <li
+                            key={item.operation_id}
+                            className={`rounded-xl border p-4 ${meta.cardClass}`}
+                          >
+                            <div className="flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between">
+                              <p className="text-sm font-semibold text-[#171A3A]">
+                                {item.payload.applicant_name} — ₹
+                                {item.payload.annual_income.toLocaleString(
+                                  "en-IN"
+                                )}
+                              </p>
+                              <span
+                                className={`inline-flex w-fit items-center gap-1.5 rounded-full px-3 py-1 text-xs font-bold ${meta.badgeClass}`}
+                              >
+                                <span
+                                  className={`h-1.5 w-1.5 rounded-full ${meta.dotClass}`}
+                                />
+                                {meta.label}
+                              </span>
+                            </div>
+                            <div className="mt-2 space-y-1 text-xs text-[#171A3A]/80">
+                              <p>
+                                {item.payload.district} · {item.payload.purpose}
+                              </p>
+                              <p>{meta.helper}</p>
+                              <p>Saved on device: {formatTime(item.createdAt)}</p>
+                              {item.lastError && (
+                                <p className="break-words font-medium text-[#7C2D12]">
+                                  Last attempt: {item.lastError}
+                                </p>
+                              )}
+                            </div>
+                          </li>
+                        );
+                      })}
                     </ul>
                   )}
                 </div>
